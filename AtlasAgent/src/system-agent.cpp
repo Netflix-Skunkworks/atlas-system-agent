@@ -112,19 +112,27 @@ void collect_system_metrics(Registry* registry, const std::unordered_map<std::st
         if (sixtySecondMetricsEnabled == true)
         {
             Logger()->debug("Gathering 60 second metrics");
+            StepTimer timer;
             gather_slow_system_metrics(&proc, &disk, &ethtool, &ntp, &pressureStall, &aws);
+            timer.lap("slow_system");
             perf_metrics.collect();
+            timer.lap("perf");
             GpuMetrics::Collect(gpu);
+            timer.lap("nvidia");
 
             atlasagent::GpuMetricsAMD::Collect(gpuAMD);
+            timer.lap("amd");
             GpuMetricsDCGM::Collect(gpuDCGM);
+            timer.lap("dcgm");
             EBSCollector::Collect(ebsMetrics);
+            timer.lap("ebs");
             ServiceMonitor::Collect(serviceMetrics);
+            timer.lap("services");
 
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now() - start);
-            Logger()->debug("Published system metrics (delay={})", elapsed);
             next_sixty_second_run += std::chrono::seconds(60);
+            log_sixty_second_timing("system", elapsed, next_sixty_second_run, timer);
         }
 
         next_run += std::chrono::seconds(1);

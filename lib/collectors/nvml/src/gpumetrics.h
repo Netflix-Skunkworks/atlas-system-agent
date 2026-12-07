@@ -7,6 +7,7 @@
 #include <lib/logger/src/logger.h>
 #include <thirdparty/spectator-cpp/spectator/registry.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -33,6 +34,12 @@ inline auto gauge(spectator::Registry* registry, const char* name, unsigned int 
         tags["id"] = id;
     }
     return registry->CreateGauge(name, tags);
+}
+
+// Whole milliseconds, for the timing log.
+inline auto to_ms(std::chrono::steady_clock::duration duration)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
 }
 
 }  // namespace detail
@@ -128,19 +135,31 @@ class GpuMetrics
                     wake.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
                     if (!stop.stop_requested())
                     {
-                        collector->poll_samples();
+                        collector->record_worker_poll(collector->poll_samples());
                     }
                 }
             });
     }
 
-    void poll_samples() noexcept
+    // How long one poll_samples() call waited for the sampler mutex, then held it. The hold is
+    // almost entirely NVML calls.
+    struct PollTiming
     {
+        std::chrono::steady_clock::duration wait{};
+        std::chrono::steady_clock::duration hold{};
+    };
+
+    PollTiming poll_samples() noexcept
+    {
+        const auto requested = std::chrono::steady_clock::now();
         absl::MutexLock lock(&sample_data_->mutex);
+        const auto acquired = std::chrono::steady_clock::now();
+        const auto timing = [&]
+        { return PollTiming{acquired - requested, std::chrono::steady_clock::now() - acquired}; };
         unsigned int count;
         if (!nvml_->get_count(&count))
         {
-            return;
+            return timing();
         }
         sample_data_->states.resize(count);
         for (auto i = 0u; i < count; ++i)
@@ -176,11 +195,12 @@ class GpuMetrics
                 Logger()->warn("GPU {} utilization sample poll failed: {}", i, static_cast<int>(result));
             }
         }
+        return timing();
     }
 
     void gpu_metrics() noexcept
     {
-        poll_samples();  // include the tail since the last background poll
+        const auto tail = poll_samples();  // include the tail since the last background poll
 
         static auto gpuCountGauge =
             registry_->CreateGauge("gpu.count", std::unordered_map<std::string, std::string>{{"provider", "nvidia"}});
@@ -190,6 +210,7 @@ class GpuMetrics
         // Publish each device's sample-weighted mean once per collection
         // interval. Empty intervals emit nothing, rather than a false zero.
         std::vector<std::pair<unsigned int, double>> averages;
+        WorkerPollStats worker;
         {
             absl::MutexLock lock(&sample_data_->mutex);
             for (auto index = 0u; index < sample_data_->states.size(); ++index)
@@ -199,6 +220,7 @@ class GpuMetrics
                     averages.emplace_back(index, *average);
                 }
             }
+            worker = std::exchange(sample_data_->worker_stats, WorkerPollStats{});
         }
         // Do not hold the sampler's mutex while writing metrics.
         for (const auto& [index, average] : averages)
@@ -206,9 +228,24 @@ class GpuMetrics
             detail::gauge(registry_, "gpu.utilizationAvg", index).Set(average);
         }
 
+        // One line per minute showing where this step's time goes: waiting for a background poll to
+        // release the mutex, this step's own poll, the legacy NVML calls below, and the background
+        // polls since the last line.
+        const auto legacy_start = std::chrono::steady_clock::now();
+        const auto log_timing = [&]
+        {
+            Logger()->info(
+                "NVML timing: tail_lock_wait_ms={} tail_poll_ms={} legacy_ms={} worker_polls={} "
+                "worker_max_poll_ms={} worker_total_poll_ms={}",
+                detail::to_ms(tail.wait), detail::to_ms(tail.hold),
+                detail::to_ms(std::chrono::steady_clock::now() - legacy_start), worker.polls,
+                detail::to_ms(worker.max_hold), detail::to_ms(worker.total_hold));
+        };
+
         unsigned count;
         if (!nvml_->get_count(&count))
         {
+            log_timing();
             return;
         }
 
@@ -246,9 +283,27 @@ class GpuMetrics
                 }
             }
         }
+        log_timing();
     }
 
    private:
+    // Background polls since the last timing log.
+    struct WorkerPollStats
+    {
+        unsigned int polls{0};
+        std::chrono::steady_clock::duration total_hold{};
+        std::chrono::steady_clock::duration max_hold{};
+    };
+
+    void record_worker_poll(const PollTiming& timing) noexcept
+    {
+        absl::MutexLock lock(&sample_data_->mutex);
+        auto& stats = sample_data_->worker_stats;
+        ++stats.polls;
+        stats.total_hold += timing.hold;
+        stats.max_hold = std::max(stats.max_hold, timing.hold);
+    }
+
     struct SampleState
     {
         NvmlDeviceHandle device{nullptr};
@@ -261,6 +316,7 @@ class GpuMetrics
         // TODO: Build with Clang -Wthread-safety to check the guard annotation.
         absl::Mutex mutex;
         std::vector<SampleState> states ABSL_GUARDED_BY(mutex);
+        WorkerPollStats worker_stats ABSL_GUARDED_BY(mutex);
     };
 
     // Heap storage keeps the collector movable for the availability factory.

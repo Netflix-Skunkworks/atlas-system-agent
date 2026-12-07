@@ -10,11 +10,13 @@
 #include <lib/logger/src/logger.h>
 #include <thirdparty/spectator-cpp/spectator/registry.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 using atlasagent::Logger;
@@ -57,6 +59,40 @@ extern terminator runner;
 // Randomized initial delay (in seconds) to avoid publishing right on a minute
 // boundary. Shared by both collector loops.
 long initial_polling_delay();
+
+// Times the steps of one 60-second pass, for log_sixty_second_timing().
+class StepTimer
+{
+   public:
+    // Records the time since the previous lap, or since construction, as " <name>_ms=<ms>".
+    void lap(std::string_view name)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        laps_ +=
+            fmt::format(" {}_ms={}", name, std::chrono::duration_cast<std::chrono::milliseconds>(now - last_).count());
+        last_ = now;
+    }
+
+    const std::string& laps() const noexcept { return laps_; }
+
+   private:
+    std::chrono::steady_clock::time_point last_{std::chrono::steady_clock::now()};
+    std::string laps_;
+};
+
+// Logs one info line per 60-second pass: the whole pass's time (delay, which also counts that pass's
+// 1- and 5-second collectors), whether it went over the 60 s budget, how late the next 60-second pass
+// already is, and each step's time. While passes run over budget, the next one starts late and the
+// 1-second collectors wait behind it.
+inline void log_sixty_second_timing(std::string_view flavor, std::chrono::milliseconds delay,
+                                    std::chrono::system_clock::time_point next_sixty_second_run, const StepTimer& timer)
+{
+    const auto overdue =
+        std::max(std::chrono::milliseconds::zero(), std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        std::chrono::system_clock::now() - next_sixty_second_run));
+    Logger()->info("Published {} metrics (delay={}ms): over_budget={} overdue_ms={}{}", flavor, delay.count(),
+                   delay >= std::chrono::seconds(60), overdue.count(), timer.laps());
+}
 
 #if defined(AGENT_FLAVOR_TITUS)
 void collect_titus_metrics(spectator::Registry* registry, const std::unordered_map<std::string, std::string>& net_tags,

@@ -91,14 +91,19 @@ void collect_titus_metrics(Registry* registry, const std::unordered_map<std::str
         // If its time to gather 60 second metrics, gather the metrics and update the next run time
         if (sixtySecondMetricsEnabled == true)
         {
+            StepTimer timer;
             gather_slow_titus_metrics(&cGroup, &proc, &disk, &aws);
+            timer.lap("slow_titus");
             perf_metrics.collect();
+            timer.lap("perf");
             GpuMetrics::Collect(gpu);
+            timer.lap("nvidia");
             ServiceMonitor::Collect(serviceMetrics);
+            timer.lap("services");
             auto elapsed =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now() - start);
-            Logger()->info("Published Titus metrics (delay={})", elapsed);
             next_sixty_second_run += std::chrono::seconds(60);
+            log_sixty_second_timing("Titus", elapsed, next_sixty_second_run, timer);
         }
 
         next_run += std::chrono::seconds(1);
